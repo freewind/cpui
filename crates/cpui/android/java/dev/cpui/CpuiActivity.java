@@ -29,4 +29,22 @@ public class CpuiActivity extends NativeActivity {
     public void restartTextInput() {
         runOnUiThread(() -> input.restart());
     }
+
+    /**
+     * Updates the focused input's text and selection state and (re)starts input when needed;
+     * called from native code.
+     */
+    public void syncTextState(
+            boolean active,
+            long seq,
+            boolean restart,
+            boolean hasState,
+            String text,
+            int selStart,
+            int selEnd,
+            boolean multiline,
+            boolean password) {
+        runOnUiThread(() -> input.syncState(
+                active, seq, restart, hasState, text, selStart, selEnd, multiline, password));
+    }
 }

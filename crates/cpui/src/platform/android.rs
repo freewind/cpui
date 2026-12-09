@@ -5,15 +5,17 @@
 
 mod frame_clock;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jni::objects::{JClass, JObject, JString};
 use jni::refs::Reference;
-use jni::sys::jint;
+use jni::sys::{jint, jlong};
 use jni::{Env, JValue, JavaVM, NativeMethod, jni_sig, jni_str, native_method};
 
 use super::TextEvent;
+use crate::context::ImeTextState;
+use crate::edit::byte_to_utf16;
 use crate::input::Key;
 use winit::platform::android::activity::AndroidApp;
 
@@ -29,13 +31,64 @@ static TEXT_INPUT: AtomicBool = AtomicBool::new(false);
 
 static TEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Text input not yet delivered.
-static TEXT_EVENTS: Mutex<Vec<TextEvent>> = Mutex::new(Vec::new());
+/// Sequence numbers of IME mutations sent from Java and drained in Rust.
+static LATEST_JAVA_SEQ: AtomicI64 = AtomicI64::new(0);
+static APPLIED_SEQ: AtomicI64 = AtomicI64::new(0);
 
-/// Implements `CpuiInputConnection.textEvent(int, String)`.
+/// Text input not yet delivered, tagged with the Java mutation sequence number.
+static TEXT_EVENTS: Mutex<Vec<(i64, TextEvent)>> = Mutex::new(Vec::new());
+
+/// Last text state pushed to Java, to skip redundant JNI calls on idle/scroll frames.
+static LAST_SYNCED: Mutex<Option<SyncedText>> = Mutex::new(None);
+
+#[derive(Clone, PartialEq, Eq)]
+struct SyncedText {
+    seq: i64,
+    has_state: bool,
+    text: String,
+    sel_start: i32,
+    sel_end: i32,
+    multiline: bool,
+    password: bool,
+}
+
+impl SyncedText {
+    fn from_state(seq: i64, state: Option<&ImeTextState>) -> Self {
+        match state {
+            Some(state) => Self {
+                seq,
+                has_state: true,
+                text: state.text.clone(),
+                sel_start: byte_to_utf16(&state.text, state.anchor) as i32,
+                sel_end: byte_to_utf16(&state.text, state.caret) as i32,
+                multiline: state.multiline,
+                password: state.password,
+            },
+            None => Self {
+                seq,
+                has_state: false,
+                text: String::new(),
+                sel_start: 0,
+                sel_end: 0,
+                multiline: false,
+                password: false,
+            },
+        }
+    }
+}
+
+/// Implements `CpuiInputConnection.textEvent(int, String, int, int, int, int, long)`.
 #[allow(deprecated)] // the macro calls the deprecated `fetch_update`
 const TEXT_EVENT: NativeMethod = native_method! {
-    static fn text_event(kind: jint, text: JString) -> (),
+    static fn text_event(
+        kind: jint,
+        text: JString,
+        a: jint,
+        b: jint,
+        c: jint,
+        d: jint,
+        seq: jlong,
+    ) -> (),
 };
 
 /// Stores the activity and registers the native method for `CpuiActivity`.
@@ -72,6 +125,11 @@ fn text_event<'local>(
     _class: JClass<'local>,
     kind: jint,
     text: JString<'local>,
+    a: jint,
+    b: jint,
+    c: jint,
+    d: jint,
+    seq: jlong,
 ) -> jni::errors::Result<()> {
     let text = if text.is_null() {
         String::new()
@@ -80,6 +138,7 @@ fn text_event<'local>(
     };
     let event = match kind {
         0 => TextEvent::Commit(text),
+        1 if a >= 0 && b >= 0 => TextEvent::PreeditU16(text, a as usize, b as usize),
         1 => TextEvent::Preedit(text),
         2 => TextEvent::Key(Key::Backspace),
         3 => TextEvent::Key(Key::Enter),
@@ -87,10 +146,22 @@ fn text_event<'local>(
             Some(key) => TextEvent::Key(key),
             None => return Ok(()),
         },
+        5 => TextEvent::ReplaceU16 {
+            start: a.max(0) as usize,
+            end: b.max(0) as usize,
+            text,
+            sel_start: c.max(0) as usize,
+            sel_end: d.max(0) as usize,
+        },
+        6 => TextEvent::SelectU16 {
+            start: a.max(0) as usize,
+            end: b.max(0) as usize,
+        },
         _ => return Ok(()),
     };
     if TEXT_ACTIVE.load(Ordering::Relaxed) {
-        TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+        TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push((seq, event));
+        LATEST_JAVA_SEQ.fetch_max(seq, Ordering::SeqCst);
         if let Some(app) = APP.get() {
             app.create_waker().wake();
         }
@@ -103,31 +174,58 @@ pub(crate) fn text_pending() -> bool {
 }
 
 pub(crate) fn take_text_events() -> Vec<TextEvent> {
-    std::mem::take(&mut *TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()))
+    let events = std::mem::take(&mut *TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(&(max_seq, _)) = events.iter().max_by_key(|(seq, _)| *seq) {
+        APPLIED_SEQ.fetch_max(max_seq, Ordering::SeqCst);
+    }
+    events.into_iter().map(|(_, event)| event).collect()
 }
 
-/// With `CpuiActivity`, starts or ends text input by focus (restarting if `switched`) and returns
-/// true.
+fn discard_pending_events() {
+    let events = std::mem::take(&mut *TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let latest = LATEST_JAVA_SEQ.load(Ordering::SeqCst);
+    let max_discarded = events.iter().map(|(seq, _)| *seq).max().unwrap_or(0);
+    APPLIED_SEQ.fetch_max(latest.max(max_discarded), Ordering::SeqCst);
+}
+
+/// With `CpuiActivity`, starts or ends text input by focus (restarting if `switched`) and syncs
+/// the focused input's text and selection to Android's `InputConnection`. Returns true.
 pub(crate) fn sync_text_input(
     focused: bool,
     switched: bool,
-    _text: Option<&crate::context::ImeTextState>,
+    text_state: Option<&ImeTextState>,
 ) -> bool {
     if !TEXT_INPUT.load(Ordering::Relaxed) {
         return false;
     }
-    if TEXT_ACTIVE.swap(focused, Ordering::Relaxed) != focused {
-        if !focused {
-            take_text_events();
+    let was_focused = TEXT_ACTIVE.swap(focused, Ordering::Relaxed);
+    if !focused {
+        if was_focused {
+            discard_pending_events();
+            *LAST_SYNCED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            set_text_input(false);
         }
-        set_text_input(focused);
-    } else if switched {
-        take_text_events();
-        with_activity(|env, activity| {
-            env.call_method(activity, jni_str!("restartTextInput"), jni_sig!("()V"), &[])?;
-            Ok(())
-        });
+        return true;
     }
+    let just_focused = !was_focused;
+    if just_focused || switched {
+        discard_pending_events();
+        *LAST_SYNCED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    let latest = LATEST_JAVA_SEQ.load(Ordering::SeqCst);
+    let applied = APPLIED_SEQ.load(Ordering::SeqCst);
+    if !just_focused && !switched && (latest > applied || text_pending()) {
+        return true;
+    }
+    let next = SyncedText::from_state(applied, text_state);
+    {
+        let mut last = LAST_SYNCED.lock().unwrap_or_else(|e| e.into_inner());
+        if !just_focused && !switched && last.as_ref() == Some(&next) {
+            return true;
+        }
+        *last = Some(next.clone());
+    }
+    send_sync_text_state(just_focused || switched, &next);
     true
 }
 
@@ -139,6 +237,29 @@ fn set_text_input(on: bool) {
             jni_str!("setTextInput"),
             jni_sig!("(Z)V"),
             &[JValue::Bool(on)],
+        )?;
+        Ok(())
+    });
+}
+
+fn send_sync_text_state(restart: bool, state: &SyncedText) {
+    with_activity(|env, activity| {
+        let text = JObject::from(env.new_string(&state.text)?);
+        env.call_method(
+            activity,
+            jni_str!("syncTextState"),
+            jni_sig!("(ZJZZLjava/lang/String;IIZZ)V"),
+            &[
+                JValue::Bool(true),
+                JValue::Long(state.seq),
+                JValue::Bool(restart),
+                JValue::Bool(state.has_state),
+                JValue::Object(&text),
+                JValue::Int(state.sel_start),
+                JValue::Int(state.sel_end),
+                JValue::Bool(state.multiline),
+                JValue::Bool(state.password),
+            ],
         )?;
         Ok(())
     });
