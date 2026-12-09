@@ -43,7 +43,13 @@ final class CpuiInputView extends View {
         if (!active) {
             return null;
         }
-        info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+        int inputType = InputType.TYPE_CLASS_TEXT;
+        if (password) {
+            inputType |= InputType.TYPE_TEXT_VARIATION_PASSWORD;
+        } else if (multiline) {
+            inputType |= InputType.TYPE_TEXT_FLAG_MULTI_LINE;
+        }
+        info.inputType = inputType;
         info.imeOptions = EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI;
