@@ -890,7 +890,13 @@ impl View {
         let ime_area = output
             .ime_area
             .map(|a| Rect::new(a.x * zoom, a.y * zoom, a.w * zoom, a.h * zoom));
-        if platform::sync_text_field(&window, output.ime, ime_area, switched) {
+        if platform::sync_text_field(
+            &window,
+            output.ime,
+            ime_area,
+            switched,
+            self.ctx.ime_text.active.then_some(&self.ctx.ime_text),
+        ) {
             return;
         }
         if changed || switched {

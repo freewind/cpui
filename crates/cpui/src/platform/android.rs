@@ -108,7 +108,11 @@ pub(crate) fn take_text_events() -> Vec<TextEvent> {
 
 /// With `CpuiActivity`, starts or ends text input by focus (restarting if `switched`) and returns
 /// true.
-pub(crate) fn sync_text_input(focused: bool, switched: bool) -> bool {
+pub(crate) fn sync_text_input(
+    focused: bool,
+    switched: bool,
+    _text: Option<&crate::context::ImeTextState>,
+) -> bool {
     if !TEXT_INPUT.load(Ordering::Relaxed) {
         return false;
     }

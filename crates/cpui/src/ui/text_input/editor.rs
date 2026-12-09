@@ -14,7 +14,7 @@ use crate::context::touch::move_end;
 use crate::edit::{self, Affinity, Cursor, History, Join};
 use crate::element::Content;
 use crate::id::Id;
-use crate::input::Key;
+use crate::input::{Key, TextEdit};
 use crate::ui::{Response, Ui};
 use crate::wrap::Wrapped;
 
@@ -646,16 +646,35 @@ impl<'v> Editor<'v, '_> {
         // Reported apart from the text, which an image on the clipboard leaves empty.
         let pasted = ctx.input.shortcuts.iter().any(|s| s.pastes());
         response.pasted |= !read_only && pasted;
+        let text_edits = std::mem::take(&mut ctx.input.text_edits);
         if !read_only {
             // A paste is an undo step of its own; typed text joins the typing before it.
             let join = if pasted { Join::Never } else { Join::Typing };
             let text = std::mem::take(&mut ctx.input.text);
-            if self.insert(ctx, &flatten(&text, multiline), join) {
+            let mut at_text = 0usize;
+            for (at, _, edit) in &text_edits {
+                let at = (*at).min(text.len());
+                if at > at_text {
+                    if self.insert(ctx, &flatten(&text[at_text..at], multiline), join) {
+                        changed = true;
+                        self.relayout();
+                    }
+                    at_text = at;
+                }
+                if self.apply_text_edit(ctx, edit, multiline) {
+                    changed = true;
+                    self.relayout();
+                }
+            }
+            if at_text < text.len()
+                && self.insert(ctx, &flatten(&text[at_text..], multiline), join)
+            {
                 changed = true;
                 self.relayout();
             }
             ctx.input.text = text;
         }
+        ctx.input.text_edits = text_edits;
         let shift = ctx.input.shift;
         for i in 0..ctx.input.keys.len() {
             let key = ctx.input.keys[i];
@@ -694,6 +713,57 @@ impl<'v> Editor<'v, '_> {
             self.navigate(ctx, key, shift, response);
         }
         response.changed |= changed;
+    }
+
+    /// Applies a range replacement or selection change from a system IME.
+    fn apply_text_edit(&mut self, ctx: &mut Context, edit: &TextEdit, multiline: bool) -> bool {
+        match edit {
+            TextEdit::ReplaceU16 {
+                start,
+                end,
+                text,
+                sel_start,
+                sel_end,
+            } => {
+                let start_b = edit::utf16_to_byte(self.value, *start);
+                let end_b = edit::utf16_to_byte(self.value, *end);
+                let range = start_b.min(end_b)..start_b.max(end_b);
+                let insert = flatten(text, multiline);
+                let limit_end = match self.max_length {
+                    Some(limit) => {
+                        let kept =
+                            self.value.chars().count() - self.value[range.clone()].chars().count();
+                        let room = limit.saturating_sub(kept);
+                        insert.char_indices().nth(room).map_or(insert.len(), |(i, _)| i)
+                    }
+                    None => insert.len(),
+                };
+                let insert = &insert[..limit_end];
+                let join = if insert.is_empty() && !range.is_empty() {
+                    Join::Deleting
+                } else if !insert.is_empty() && range.is_empty() {
+                    Join::Typing
+                } else {
+                    Join::Never
+                };
+                let edited = if !insert.is_empty() || !range.is_empty() {
+                    self.replace(ctx, range, insert, join);
+                    true
+                } else {
+                    false
+                };
+                let anchor_b = edit::utf16_to_byte(self.value, *sel_start);
+                let caret_b = edit::utf16_to_byte(self.value, *sel_end);
+                self.cursor = Cursor::span(anchor_b, caret_b).clamp(self.value);
+                edited
+            }
+            TextEdit::SelectU16 { start, end } => {
+                let anchor_b = edit::utf16_to_byte(self.value, *start);
+                let caret_b = edit::utf16_to_byte(self.value, *end);
+                self.cursor = Cursor::span(anchor_b, caret_b).clamp(self.value);
+                false
+            }
+        }
     }
 
     /// Moves the caret or the selection for `key`, or runs the key's command.

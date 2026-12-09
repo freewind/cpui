@@ -293,5 +293,28 @@ pub(crate) fn word_at(text: &str, pos: usize) -> Range<usize> {
     last
 }
 
+/// Converts a UTF-8 byte offset in `text` to a UTF-16 code unit offset.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn byte_to_utf16(text: &str, byte_pos: usize) -> usize {
+    let mut pos = byte_pos.min(text.len());
+    while !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    text[..pos].encode_utf16().count()
+}
+
+/// Converts a UTF-16 code unit offset in `text` to a UTF-8 byte offset on a char boundary.
+pub(crate) fn utf16_to_byte(text: &str, u16_pos: usize) -> usize {
+    let mut seen = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        let len = ch.len_utf16();
+        if seen >= u16_pos || seen + len > u16_pos {
+            return byte_idx;
+        }
+        seen += len;
+    }
+    text.len()
+}
+
 #[cfg(test)]
 mod tests;

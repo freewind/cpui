@@ -84,3 +84,20 @@ fn clamp_snaps_to_char_boundaries() {
     let cursor = Cursor::span(99, 2);
     assert_eq!(cursor.clamp("中文"), Cursor::span(6, 0));
 }
+
+#[test]
+fn utf16_offsets_handle_cjk_and_emoji() {
+    let text = "a中😀b";
+    assert_eq!(byte_to_utf16(text, 0), 0);
+    assert_eq!(byte_to_utf16(text, 1), 1);
+    assert_eq!(byte_to_utf16(text, 4), 2);
+    assert_eq!(byte_to_utf16(text, 8), 4);
+    assert_eq!(byte_to_utf16(text, 9), 5);
+    assert_eq!(utf16_to_byte(text, 0), 0);
+    assert_eq!(utf16_to_byte(text, 1), 1);
+    assert_eq!(utf16_to_byte(text, 2), 4);
+    // Inside surrogate pair rounds down to emoji start.
+    assert_eq!(utf16_to_byte(text, 3), 4);
+    assert_eq!(utf16_to_byte(text, 4), 8);
+    assert_eq!(utf16_to_byte(text, 5), 9);
+}

@@ -763,6 +763,19 @@ impl Widget for TextInput<'_> {
 
         let cursor = editor.cursor;
         let filled = !editor.value.is_empty();
+        if focused && !read_only {
+            let ime_text = &mut ctx.ime_text;
+            ime_text.active = true;
+            ime_text.id = Some(id);
+            if ime_text.text != *editor.value {
+                ime_text.text.clear();
+                ime_text.text.push_str(editor.value);
+            }
+            ime_text.anchor = cursor.anchor;
+            ime_text.caret = cursor.caret;
+            ime_text.multiline = multiline;
+            ime_text.password = password;
+        }
         // Assistive technology reads what is committed, not the composition.
         let mut committed = None;
         let composition = (focused && !read_only && !ctx.input.preedit.is_empty()).then(|| {
@@ -827,7 +840,9 @@ impl Widget for TextInput<'_> {
         }
         // Report the selection's ends for touch handles, omitting an end scrolled out of view. A
         // long press on no text leaves only a caret, until typing or a key press.
-        let typed = !ctx.input.text.is_empty() || !ctx.input.keys.is_empty();
+        let typed = !ctx.input.text.is_empty()
+            || !ctx.input.text_edits.is_empty()
+            || !ctx.input.keys.is_empty();
         let collapsed = !cursor.has_selection();
         let keep =
             !collapsed || (!typed && (ctx.touch.long_press == Some(id) || ctx.touch.collapsed));

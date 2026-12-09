@@ -791,6 +791,8 @@ pub struct Input {
     pub shortcuts: Vec<Shortcut>,
     /// Typed or committed text.
     pub text: String,
+    /// Range edits and selection changes from a system IME targeting the focused text input.
+    pub(crate) text_edits: Vec<(usize, usize, TextEdit)>,
     /// Composing text of the input method.
     pub preedit: String,
     /// Input method cursor, a byte range in `preedit`: empty for a caret, otherwise the segment
@@ -815,6 +817,24 @@ pub struct Input {
     /// Text and keys held back for a later pass, as in `text` and `key_text`.
     held_text: String,
     held_keys: Vec<(Key, usize)>,
+    held_text_edits: Vec<(usize, usize, TextEdit)>,
+}
+
+/// An edit from a system input method targeting the focused text input's UTF-16 buffer.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TextEdit {
+    ReplaceU16 {
+        start: usize,
+        end: usize,
+        text: String,
+        sel_start: usize,
+        sel_end: usize,
+    },
+    SelectU16 {
+        start: usize,
+        end: usize,
+    },
 }
 
 impl Input {
@@ -841,6 +861,11 @@ impl Input {
         self.key_text.push((key, self.text.len()));
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn push_text_edit(&mut self, edit: TextEdit) {
+        self.text_edits.push((self.text.len(), self.key_text.len(), edit));
+    }
+
     /// Holds back what arrived after the first key that later input has to follow: a key with
     /// text after it, or Tab with anything after it. Space is not one, as its text comes with it.
     /// Returns whether anything was held.
@@ -852,7 +877,8 @@ impl Input {
             }
             let later = &recorded[n + 1..];
             let next = (later.iter().find(|&&(k, _)| k != Key::Space)).map_or(text.len(), |k| k.1);
-            next > at || (key == Key::Tab && (!later.is_empty() || at < text.len()))
+            let edit_after = self.text_edits.iter().any(|&(_, kc, _)| kc > n);
+            next > at || edit_after || (key == Key::Tab && (!later.is_empty() || at < text.len()))
         });
         let Some(n) = split else {
             return false;
@@ -871,17 +897,24 @@ impl Input {
         self.key_text.truncate(n + 1);
         self.held_text.push_str(&self.text[at..]);
         self.text.truncate(at);
+        let split_edits = self.text_edits.partition_point(|&(_, kc, _)| kc <= n);
+        self.held_text_edits.extend(
+            self.text_edits
+                .drain(split_edits..)
+                .map(|(off, kc, edit)| (off - at, kc - (n + 1), edit)),
+        );
         true
     }
 
     /// Restores the input held back by [`hold_later`](Self::hold_later), after
     /// [`end_frame`](Self::end_frame). Returns whether there was any.
     pub(crate) fn release_held(&mut self) -> bool {
-        if self.held_text.is_empty() && self.held_keys.is_empty() {
+        if self.held_text.is_empty() && self.held_keys.is_empty() && self.held_text_edits.is_empty() {
             return false;
         }
         std::mem::swap(&mut self.text, &mut self.held_text);
         std::mem::swap(&mut self.key_text, &mut self.held_keys);
+        std::mem::swap(&mut self.text_edits, &mut self.held_text_edits);
         self.keys.extend(self.key_text.iter().map(|&(key, _)| key));
         true
     }
@@ -897,6 +930,7 @@ impl Input {
         (self.pinch, self.wheel_control) = (None, false);
         self.keys.clear();
         self.key_text.clear();
+        self.text_edits.clear();
         self.dropped.clear();
         (self.file_dialog, self.file_dialog_unavailable) = (None, None);
         self.shortcuts.clear();

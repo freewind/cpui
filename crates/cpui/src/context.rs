@@ -65,6 +65,20 @@ pub(crate) struct ImeTarget {
     pub(crate) caret: Rect,
 }
 
+/// Snapshot of the focused editable `TextInput`'s text and selection, for system IMEs that read
+/// surrounding text (Android). Reuses its string buffer across frames so steady frames do not
+/// allocate.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ImeTextState {
+    pub(crate) active: bool,
+    pub(crate) id: Option<Id>,
+    pub(crate) text: String,
+    pub(crate) anchor: usize,
+    pub(crate) caret: usize,
+    pub(crate) multiline: bool,
+    pub(crate) password: bool,
+}
+
 /// Text the app shows on its window or icon, such as the title: kept, so that setting the same
 /// text again, as every frame may, neither allocates nor reaches the system.
 #[derive(Debug, Default)]
@@ -629,6 +643,7 @@ pub struct Context {
     /// Input text set by assistive technology for its target to take this pass.
     pub(crate) access_value: Option<(Id, String)>,
     pub(crate) ime: Option<ImeTarget>,
+    pub(crate) ime_text: ImeTextState,
     pub(crate) repaint: bool,
     /// This pass handled input that may change app state: build again.
     pub(crate) settle: bool,
@@ -886,6 +901,7 @@ impl Context {
             access_requests: VecDeque::new(),
             access_value: None,
             ime: None,
+            ime_text: ImeTextState::default(),
             repaint: false,
             settle: false,
             relayout: false,
@@ -1146,6 +1162,7 @@ impl Context {
         self.middle_clicked = None;
         self.focus_claimed = false;
         self.ime = None;
+        self.ime_text.active = false;
         // Scrolling by a drag at an edge goes on, as a fling does.
         self.repaint = self.inertia.iter().any(Inertia::active)
             || self.drag.as_ref().is_some_and(|d| d.scrolls);
@@ -1193,6 +1210,7 @@ impl Context {
         self.touch_begin();
         self.focus_claimed = false;
         self.ime = None;
+        self.ime_text.active = false;
         self.repaint = false;
         self.relayout = false;
         self.fade_theme();
@@ -1209,6 +1227,7 @@ impl Context {
             || dragged
             || !input.keys.is_empty()
             || !input.text.is_empty()
+            || !input.text_edits.is_empty()
             || !input.shortcuts.is_empty()
             || !input.dropped.is_empty()
             || input.file_dialog.is_some()

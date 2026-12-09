@@ -883,6 +883,19 @@ pub(crate) enum TextEvent {
     Commit(String),
     /// Composing text; empty ends composition.
     Preedit(String),
+    /// Composing text with cursor range in UTF-16 code units of `text`.
+    #[cfg(target_os = "android")]
+    PreeditU16(String, usize, usize),
+    #[cfg(target_os = "android")]
+    ReplaceU16 {
+        start: usize,
+        end: usize,
+        text: String,
+        sel_start: usize,
+        sel_end: usize,
+    },
+    #[cfg(target_os = "android")]
+    SelectU16 { start: usize, end: usize },
     /// A key the control leaves to the text input, such as Enter, an arrow, or Backspace with
     /// nothing left in the control.
     Key(crate::input::Key),
@@ -891,21 +904,24 @@ pub(crate) enum TextEvent {
 /// Syncs the system text control and returns true, where one handles input (iOS, and `CpuiActivity`
 /// on Android). It shows or hides the keyboard by focus and resets when focus switches inputs. On
 /// false the caller toggles the IME through winit.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(unused_variables))]
 #[cfg_attr(not(target_os = "ios"), allow(unused_variables))]
 pub(crate) fn sync_text_field(
     window: &Arc<Window>,
     focused: bool,
     area: Option<Rect>,
     switched: bool,
+    text: Option<&crate::context::ImeTextState>,
 ) -> bool {
     #[cfg(target_os = "ios")]
     {
+        let _ = text;
         apple::focus_text_field(window, focused, area, switched);
         true
     }
     #[cfg(target_os = "android")]
     {
-        android::sync_text_input(focused, switched)
+        android::sync_text_input(focused, switched, text)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
@@ -927,6 +943,33 @@ pub(crate) fn take_text(input: &mut Input, trace: bool) {
         match event {
             TextEvent::Commit(text) => input.text.push_str(&text),
             TextEvent::Preedit(text) => (input.preedit, input.preedit_cursor) = (text, None),
+            #[cfg(target_os = "android")]
+            TextEvent::PreeditU16(text, start, end) => {
+                let cursor = (!text.is_empty()).then(|| {
+                    let a = crate::edit::utf16_to_byte(&text, start);
+                    let b = crate::edit::utf16_to_byte(&text, end);
+                    (a.min(b), a.max(b))
+                });
+                (input.preedit, input.preedit_cursor) = (text, cursor);
+            }
+            #[cfg(target_os = "android")]
+            TextEvent::ReplaceU16 {
+                start,
+                end,
+                text,
+                sel_start,
+                sel_end,
+            } => input.push_text_edit(crate::input::TextEdit::ReplaceU16 {
+                start,
+                end,
+                text,
+                sel_start,
+                sel_end,
+            }),
+            #[cfg(target_os = "android")]
+            TextEvent::SelectU16 { start, end } => {
+                input.push_text_edit(crate::input::TextEdit::SelectU16 { start, end });
+            }
             TextEvent::Key(key) => input.push_key(key),
         }
     }

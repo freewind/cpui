@@ -83,3 +83,27 @@ fn insert_and_delete_copy_paste_and_cut_outside_apple_platforms() {
     };
     assert_eq!((copy.editing(), paste.pastes(), cut.editing()), expected);
 }
+
+#[test]
+fn text_edits_after_a_key_wait_with_their_text_offset() {
+    let mut input = Input::default();
+    input.text.push('a');
+    input.push_key(Key::Enter);
+    input.text.push('b');
+    input.push_text_edit(TextEdit::ReplaceU16 {
+        start: 0,
+        end: 1,
+        text: String::new(),
+        sel_start: 0,
+        sel_end: 0,
+    });
+    input.push_text_edit(TextEdit::SelectU16 { start: 0, end: 0 });
+    assert!(input.hold_later());
+    assert_eq!((input.text.as_str(), input.keys.as_slice()), ("a", &[Key::Enter][..]));
+    assert!(input.text_edits.is_empty());
+    input.end_frame();
+    assert!(input.release_held());
+    assert_eq!(input.text, "b");
+    assert_eq!(input.text_edits.len(), 2);
+    assert_eq!(input.text_edits[0].0, 1);
+}
